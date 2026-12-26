@@ -22,7 +22,7 @@ def slug(value):
     return result
 
 
-def layout(assets, primary_ids=None, digests=None):
+def layout(assets, primary_ids=None, digest_for=None):
     if len({asset['id'].lower() for asset in assets}) != len(assets):
         raise ValueError('Duplicate native asset identity')
     groups = defaultdict(list)
@@ -37,9 +37,9 @@ def layout(assets, primary_ids=None, digests=None):
             bodies[asset.get('bodyVariant') or 'standalone'].append(asset)
         # Items whose source XML differs only in ways the converter ignores export byte-identical
         # glTF under different identities. Those are one model, not variants needing review.
-        if digests:
+        if digest_for:
             for body, same in bodies.items():
-                if len(same) > 1 and len({digests[a['id']] for a in same}) == 1:
+                if len(same) > 1 and len({digest_for(a['id']) for a in same}) == 1:
                     bodies[body] = [min(same, key=lambda a: a['id'])]
             candidates = [a for same in bodies.values() for a in same]
         # A unique authored body is canonical. For a simple unisex pair, use
@@ -139,12 +139,20 @@ def package(release, output, discovery, npc=None, legacy=None, database=None):
             sources[asset['id']] = npc / asset['uri']
     catalog = read(release / 'simulator-catalog.json')
     primary_ids = {p['assetId'] for i in catalog['items'] if i['availability'] != 'unavailable' for p in i['parts']}
-    assets, choices = layout(manifest['assets'], primary_ids, {i: sha(path) for i, path in sources.items()})
+    assets, choices = layout(manifest['assets'], primary_ids, lambda key: sha(sources[key]))
     faces = read(release / 'customization.json')['faces']
     for asset in assets:
         preset = ('10300001' if asset.get('bodyVariant') == 'male' else '10300003') if asset['id'] in {'f_body', 'm_body'} else asset.get('itemId') if asset.get('slot') == 'FA' else None
         if preset and preset in faces:
             asset.update(facePreset=preset, customizationUri='customization.json')
+        gltf = read(sources[asset['id']])
+        external = [r['uri'] for kind in ['buffers', 'images'] for r in gltf.get(kind, [])
+                    if r.get('uri') and not r['uri'].startswith('data:')]
+        if external:
+            raise ValueError('Relocation requires explicit dependency mapping: ' + asset['id'])
+        asset['clipMetadata'] = [{'name': clip['name'], 'duration': max(
+            (gltf['accessors'][s['input']].get('max', [0])[0] for s in clip['samplers']), default=0)}
+            for clip in gltf.get('animations', [])]
     output.mkdir(parents=True)
     source_uris = {a['uri'] for a in read(release / 'native-manifest.json')['assets']}
     # Public auxiliary resources retain their paths relative to customization.json.
@@ -156,16 +164,7 @@ def package(release, output, discovery, npc=None, legacy=None, database=None):
             raise ValueError('Unreferenced model in release inventory: ' + relative)
         link(release / relative, output / relative)
     for asset in assets:
-        source = sources[asset['id']]
-        gltf = read(source)
-        external = [r['uri'] for kind in ['buffers', 'images'] for r in gltf.get(kind, [])
-                    if r.get('uri') and not r['uri'].startswith('data:')]
-        if external:
-            raise ValueError('Relocation requires explicit dependency mapping: ' + asset['id'])
-        asset['clipMetadata'] = [{'name': clip['name'], 'duration': max(
-            (gltf['accessors'][s['input']].get('max', [0])[0] for s in clip['samplers']), default=0)}
-            for clip in gltf.get('animations', [])]
-        link(source, output / asset['uri'])
+        link(sources[asset['id']], output / asset['uri'])
     manifest['assets'] = assets
     catalog = read(release / 'simulator-catalog.json')
     recovered = {(r['itemId'], r['bodyVariant']): r['candidateEntry'] for r in audit_hair(release, discovery)}
