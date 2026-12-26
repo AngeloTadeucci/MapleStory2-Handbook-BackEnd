@@ -9,7 +9,7 @@ from pathlib import Path
 from expand_wardrobe import recover_baseline_hair_forms, equipment_animation_issue, retain_unselected_entries
 from migration_inventory import model_references, safe_path, sha, write
 from migration_recovery import restore
-from package_models import layout, retain_legacy
+from package_models import layout, package, retain_legacy
 from migration_standalone import prepare as prepare_standalone
 from migration_collect import collect
 from migration_inventory_jobs import prepare as prepare_inventory
@@ -273,9 +273,9 @@ class MigrationTests(unittest.TestCase):
     def test_byte_identical_variants_collapse_to_one_default(self):
         assets = [{'id': name, 'input': 'Item/tee.nif', 'bodyVariant': 'male', 'slot': 'CL', 'attach': 'Bip01'}
                   for name in ['b-item', 'a-item']]
-        _, choices = layout(assets, {'a-item', 'b-item'}, {'a-item': 'same', 'b-item': 'same'})
+        _, choices = layout(assets, {'a-item', 'b-item'}, lambda key: 'same')
         self.assertEqual(choices[0]['defaultAssetId'], 'a-item')
-        _, choices = layout(assets, {'a-item', 'b-item'}, {'a-item': 'one', 'b-item': 'other'})
+        _, choices = layout(assets, {'a-item', 'b-item'}, lambda key: key)
         self.assertIsNone(choices[0]['defaultAssetId'])
 
     def test_primary_catalog_geometry_wins_over_unused_baseline_duplicate(self):
@@ -283,6 +283,57 @@ class MigrationTests(unittest.TestCase):
         result, choices = layout(assets, {'equipped'})
         self.assertEqual(choices[0]['defaultAssetId'], 'equipped')
         self.assertEqual(next(a['uri'] for a in result if a['id'] == 'equipped'), 'hair_a/hair_a.gltf')
+
+    def test_package_hashes_only_competing_sources_but_checks_every_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            models = [('single', 'coat', 'male'), ('hat-f', 'hat', 'female'), ('hat-m', 'hat', 'male'),
+                      ('shirt-b', 'shirt', 'male'), ('shirt-a', 'shirt', 'male'), ('unused', 'shirt', 'male')]
+            assets = [{'id': name, 'input': model + '.nif', 'uri': name + '.gltf', 'bodyVariant': body}
+                      for name, model, body in models]
+            for asset in assets:
+                write(root / asset['uri'], {'asset': {'version': '2.0'}})
+            write(root / 'native-manifest.json', {'assets': assets})
+            write(root / 'simulator-catalog.json', {'items': [
+                {'itemId': 1, 'availability': 'preview', 'bodyVariant': 'male', 'slots': ['CL'],
+                 'parts': [{'assetId': 'shirt-a'}, {'assetId': 'shirt-b'}]}]})
+            write(root / 'customization.json', {'faces': {}})
+            write(root / 'coverage.json', {})
+            write(root / 'failure-families.json', [])
+            write(root / 'animation-compatibility.json', {})
+            write(root / 'release-inventory.json', {'files': []})
+            write(root / 'discovery.json', [])
+            out = root / 'candidate'
+            with patch('package_models.sha', wraps=sha) as digest:
+                package(root, out, root / 'discovery.json')
+            inputs = [c.args[0].name for c in digest.call_args_list if c.args[0].parent == root]
+            self.assertCountEqual(inputs, ['shirt-a.gltf', 'shirt-b.gltf'])
+            choices = json.loads((out / 'model-variants.json').read_text())['models']
+            self.assertEqual({c['model']: c['defaultAssetId'] for c in choices},
+                             {'coat': 'single', 'hat': 'hat-m', 'shirt': 'shirt-a'})
+            files = json.loads((out / 'model-files.json').read_text())['files']
+            self.assertCountEqual([f['path'] for f in files],
+                                  [p.relative_to(out).as_posix() for p in out.rglob('*')
+                                   if p.is_file() and p != out / 'model-files.json'])
+            self.assertEqual(sum(f['path'].endswith('.gltf') for f in files), len(assets))
+            for record in files:
+                self.assertEqual(sha(out / record['path']), record['sha256'])
+
+    def test_unreadable_model_does_not_leave_a_partial_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root / 'native-manifest.json', {'assets': [
+                {'id': 'hat', 'input': 'hat.nif', 'uri': 'missing.gltf'}]})
+            write(root / 'simulator-catalog.json', {'items': []})
+            write(root / 'customization.json', {'faces': {}})
+            write(root / 'release-inventory.json', {'files': []})
+            with self.assertRaises(FileNotFoundError):
+                package(root, root / 'candidate', root / 'discovery.json')
+            self.assertFalse((root / 'candidate').exists())
+            (root / 'missing.gltf').mkdir()
+            with self.assertRaises(OSError):
+                package(root, root / 'candidate', root / 'discovery.json')
+            self.assertFalse((root / 'candidate').exists())
 
     def test_baseline_reuse_recovers_both_forms_without_claiming_visual_review(self):
         entry = {'slots': ['HR'], 'hairForms': {}, 'availability': 'verified', 'parts': [{'assetId': 'loose'}]}
